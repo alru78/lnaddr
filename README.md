@@ -16,6 +16,11 @@ A Lightning address (`you@yourdomain.com`) for a node with no public address.
 
 </div>
 
+> [!WARNING]
+> **Beta.** deadhop lnaddr is beta software, and there could be bugs. It has only been tested with
+> small amounts: start small, with sums you can afford to lose. Known problems are in the
+> [open issues](https://github.com/deadhop/lnaddr/issues); please report anything else you find.
+
 A Lightning address (LUD-16) is a web endpoint: a wallet fetches
 `https://yourdomain/.well-known/lnurlp/you`, then calls back for an invoice. From a node at home,
 that usually means a VPN, a tunnel or a forwarded port, and each gives your node's network a way
