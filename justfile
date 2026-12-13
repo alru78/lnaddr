@@ -7,3 +7,7 @@ check:
 # Move the shared crates (and the patched rmcp) to the newest commit of deadhop/server's main
 update-server-crates:
     cargo update -p deadhop-tlspin -p deadhop-cvm -p deadhop-net -p deadhop-common -p deadhop-netengine
+
+# The prose gate CI runs (needs qc: cargo install --locked --git https://github.com/deadhop/qc --tag v0.1.0)
+prose:
+    qc prose

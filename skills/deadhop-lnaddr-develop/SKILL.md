@@ -23,17 +23,18 @@ It runs `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings
 `cargo llvm-cov --all-targets --locked --fail-under-lines 100 --fail-under-functions 100`. CI runs
 the same on every pull request; run it before you push.
 
-- **Coverage is 100% of lines and functions**, binaries included (the tests run them as
-  processes and stop them with SIGINT and SIGTERM). Every new line needs a test that reaches it;
-  do not lower the thresholds or exclude code to pass.
-- **`--locked`** means `Cargo.lock` must already match `Cargo.toml`. Commit the lock file with
-  any dependency change.
-- Tests run the whole system in process: a Nostr relay, the node, fake LND, Core Lightning,
-  phoenixd and LNbits backends that sign real BOLT11 invoices, and the gateway on real sockets.
-  Add a fake-backend case when you touch a backend; nothing tests against a live node, so keep
-  the fakes faithful to each API's documentation.
-- Every configuration mistake should fail with a message that names the setting. Tests check
-  those messages, so update them with the wording.
+Coverage must be 100% of lines and functions, binaries included; the tests run them as processes
+and stop them with SIGINT and SIGTERM. Every new line needs a test that reaches it. Do not lower
+the thresholds or exclude code to pass. With `--locked`, `Cargo.lock` must already match
+`Cargo.toml`, so commit the lock file with any dependency change.
+
+Tests run the whole system in process: a Nostr relay, the node, fake LND, Core Lightning, phoenixd
+and LNbits backends that sign real BOLT11 invoices, and the gateway on real sockets. Add a
+fake-backend case when you touch a backend. Nothing tests against a live node, so keep the fakes
+faithful to each API's documentation.
+
+Every configuration mistake should fail with a message that names the setting. Tests check those
+messages, so update them with the wording.
 
 ## Shared crates from deadhop/server
 
@@ -45,15 +46,17 @@ just update-server-crates   # cargo update -p deadhop-tlspin -p deadhop-cvm -p d
 just check
 ```
 
-- A change those crates need goes to deadhop/server first. Once it is merged there, run
-  `just update-server-crates` here, adapt, and open the lnaddr pull request.
-- Never commit a `Cargo.lock` whose `deadhop-*` entries lack a
-  `source = "git+https://github.com/deadhop/server…"` line (for example after building against
-  a local path override): CI's `--locked` build fails on it.
-- The repository must build from its own clone: no path dependencies that reach outside it. To
-  work on server and lnaddr together, get both from a https://github.com/deadhop/stack checkout
-  (`just clone`) and point Cargo at the local server checkout only temporarily, in nothing you
-  commit; restore `Cargo.lock` before committing.
+A change those crates need goes to deadhop/server first. Once it is merged there, run
+`just update-server-crates` here, adapt, and open the lnaddr pull request.
+
+Never commit a `Cargo.lock` whose `deadhop-*` entries lack a
+`source = "git+https://github.com/deadhop/server…"` line (for example after building against a
+local path override). CI's `--locked` build fails on it.
+
+The repository must build from its own clone, with no path dependencies that reach outside it. To
+work on server and lnaddr together, get both from a https://github.com/deadhop/stack checkout
+(`just clone`) and point Cargo at the local server checkout only temporarily, in nothing you
+commit. Restore `Cargo.lock` before committing.
 
 ## Brand copies
 
@@ -88,10 +91,8 @@ Run both binaries against it to try a change by hand (the operator skill
 
 ## Docs and pull requests
 
-- The user docs are in https://github.com/deadhop/site under `docs/lnaddr/`. A change to a
-  setting, command or behaviour needs a matching pull request there; do not add docs to this
-  repository beyond the README. Setting names must match the source exactly (`LNADDR_NODE_*`,
-  `LNADDR_GATEWAY_*`).
-- Open issues and pull requests in https://github.com/deadhop/lnaddr.
-- Never commit keys, macaroons, runes or tokens, even test ones from a real node; tests make
-  their own.
+The user docs are in https://github.com/deadhop/site under `docs/lnaddr/`. A change to a setting,
+command or behaviour needs a matching pull request there; do not add docs to this repository
+beyond the README. Setting names must match the source exactly (`LNADDR_NODE_*`,
+`LNADDR_GATEWAY_*`). Open issues and pull requests in https://github.com/deadhop/lnaddr. Never
+commit keys, macaroons, runes or tokens, even test ones from a real node; tests make their own.
