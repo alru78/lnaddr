@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::node::config::{self, Config, KEY_FILE};
 use crate::node::mcp::NodeServer;
 use crate::node::network::{pool_states, LANE};
+use crate::node::page;
+use crate::node::platform::Platform;
 use crate::node::service::Service;
 use crate::pool::Pool;
 
@@ -454,6 +456,9 @@ pub const USAGE: &str = "usage:
   lnaddr-node [serve]        run the node service
   lnaddr-node pubkey         print the node's public key (npub), creating its key if needed
   lnaddr-node check          check the configuration and make a test invoice on the backend
+  lnaddr-node page           serve the read-only status page from LNADDR_NODE_PUBLIC_DIR
+                             on LNADDR_NODE_PAGE_LISTEN (default 0.0.0.0:8080)
+  lnaddr-node ready          exit 0 when the node serves (for health checks)
   lnaddr-node version        print the version
 
 options:
@@ -562,10 +567,23 @@ pub async fn check(cfg: &Config, out: &mut dyn Write) -> ExitCode {
 
 /// Start with `cfg` and serve until `shutdown`.
 pub async fn serve(cfg: Result<Config, String>, shutdown: crate::Shutdown) -> Result<(), String> {
-    let running = start(cfg?).await?;
+    let cfg = cfg?;
+    let public = cfg.public_dir.clone();
+    if let Some(dir) = &public {
+        crate::files::open_dir(&cfg.data_dir)?;
+        let keys = crate::files::load_or_create_keys(&cfg.data_dir.join(KEY_FILE))?;
+        let npub = keys.public_key().to_bech32().expect("keys encode");
+        page::publish(dir, &page::Status::configured(page::State::Starting, npub, &cfg))?;
+    }
+    let running = start(cfg).await?;
     let npub = running.keys.public_key().to_bech32().expect("keys encode");
     tracing::info!(%npub, "lnaddr node is serving");
-    running.until(shutdown).await
+    let status = public.map(|dir| tokio::spawn(page::status_loop(running.svc.clone(), npub, dir)));
+    let outcome = running.until(shutdown).await;
+    if let Some(task) = status {
+        task.abort();
+    }
+    outcome
 }
 
 /// What the binary runs.
@@ -618,10 +636,37 @@ pub async fn command(
             Ok(cfg) => check(&cfg, out).await,
             Err(e) => fail(out, &e),
         },
-        "serve" => match serve(config::load(config::BUILTIN, &lookup), shutdown).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(out, &e),
+        "serve" => {
+            // With a public directory, a node that cannot start for want of
+            // settings waits in setup mode and says why, instead of exiting.
+            let outcome = match (
+                config::load(config::BUILTIN, &lookup),
+                config::public_dir_only(config::BUILTIN, &lookup),
+            ) {
+                (Err(e), Some(dir)) => page::setup_mode(&e, &lookup, &dir, shutdown).await,
+                (cfg, _) => serve(cfg, shutdown).await,
+            };
+            match outcome {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(out, &e),
+            }
+        }
+        "page" => match config::public_dir_only(config::BUILTIN, &lookup) {
+            Some(dir) => {
+                let listen = log_filter_or(lookup("LNADDR_NODE_PAGE_LISTEN"), page::DEFAULT_PAGE_LISTEN);
+                let platform = Platform::from_lookup(&lookup).ok().flatten().map(|p| p.kind);
+                match page::serve_page(dir, listen, platform, shutdown).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => fail(out, &e),
+                }
+            }
+            None => fail(out, "the status page needs LNADDR_NODE_PUBLIC_DIR"),
         },
+        "ready" => page::ready(
+            config::public_dir_only(config::BUILTIN, &lookup).as_deref(),
+            crate::unix_now(),
+            out,
+        ),
         _ => usage(out),
     }
 }
@@ -842,6 +887,106 @@ pub mod tests {
             .contains("/does/not/exist"));
         // serve with an immediate shutdown.
         assert_eq!(run(&[]).await.0, ExitCode::SUCCESS);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_a_platform_it_waits_for_its_settings_publishes_its_status_and_serves_a_page() {
+        let r = node_rig(Kind::Lnd).await;
+        let data = r.dir.path().join("platform");
+        let public = r.dir.path().join("public");
+        let base: Vec<(String, String)> = vec![
+            ("LNADDR_NODE_DATA_DIR".into(), data.display().to_string()),
+            ("LNADDR_NODE_PUBLIC_DIR".into(), public.display().to_string()),
+            ("LNADDR_NODE_PLATFORM".into(), "startos".into()),
+            ("LNADDR_NODE_RELAYS".into(), r.relay_url.clone()),
+        ];
+        let run = |env: Vec<(String, String)>, args: &[&str], wait: Duration| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            async move {
+                let lookup = move |k: &str| env.iter().rev().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+                let mut out = Vec::new();
+                let code = command(&args, Box::new(lookup), Box::pin(tokio::time::sleep(wait)), &mut out).await;
+                (code, String::from_utf8(out).unwrap())
+            }
+        };
+
+        // Nothing entered yet: setup mode, not an exit.
+        let (code, out) = run(base.clone(), &[], Duration::ZERO).await;
+        assert_eq!(code, ExitCode::SUCCESS, "{out}");
+        let s = page::read_status(&public).unwrap();
+        assert_eq!(s.state, page::State::Setup);
+        assert_eq!(s.platform, Some(crate::node::platform::Kind::Startos));
+        assert!(s.missing.contains(&"LNADDR_NODE_GATEWAYS".to_string()), "{s:?}");
+        assert!(s.problem.unwrap().contains("gateway"));
+        let npub = std::fs::read_to_string(public.join(page::PUBKEY_FILE)).unwrap();
+        assert_eq!(npub.trim(), s.npub);
+        let (code, out) = run(base.clone(), &["ready"], Duration::ZERO).await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.contains("setup mode"), "{out}");
+
+        // Entered: it serves with the same key and keeps its status fresh.
+        let mut full = base.clone();
+        full.extend([
+            ("LNADDR_NODE_GATEWAYS".to_string(), gateway_keys().public_key().to_hex()),
+            ("LNADDR_NODE_BACKEND".into(), "lnd".into()),
+            ("LNADDR_NODE_BACKEND_URL".into(), r.cfg.backend.url.clone()),
+            (
+                "LNADDR_NODE_BACKEND_SECRET".into(),
+                crate::node::backend::testutil::SECRET.into(),
+            ),
+            ("LNADDR_NODE_NETWORK".into(), "regtest".into()),
+            ("LNADDR_NODE_ADDRESSES".into(), "alice".into()),
+        ]);
+        let (code, out) = run(full.clone(), &[], Duration::from_millis(1500)).await;
+        assert_eq!(code, ExitCode::SUCCESS, "{out}");
+        let served = page::read_status(&public).unwrap();
+        assert_eq!(served.state, page::State::Serving);
+        assert_eq!((served.npub.as_str(), served.addresses.len()), (npub.trim(), 1));
+        assert_eq!(served.backend.as_deref(), Some("LND"));
+
+        // A refused value is setup mode too, and says what was refused.
+        let mut wrong = full.clone();
+        wrong.push(("LNADDR_NODE_USE_TOR".into(), "true".into()));
+        assert_eq!(run(wrong, &[], Duration::ZERO).await.0, ExitCode::SUCCESS);
+        let s = page::read_status(&public).unwrap();
+        assert!(s.missing.is_empty() && s.problem.unwrap().contains("Tor service"));
+
+        // The page: it needs the public directory and a place to listen.
+        let mut no_dir = full.clone();
+        no_dir.retain(|(k, _)| k != "LNADDR_NODE_PUBLIC_DIR");
+        let (code, out) = run(no_dir.clone(), &["page"], Duration::ZERO).await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.contains("needs LNADDR_NODE_PUBLIC_DIR"));
+        assert!(run(no_dir, &["ready"], Duration::ZERO)
+            .await
+            .1
+            .contains("set LNADDR_NODE_PUBLIC_DIR"));
+        let mut bad_listen = full.clone();
+        bad_listen.push(("LNADDR_NODE_PAGE_LISTEN".into(), "not an address".into()));
+        let (code, out) = run(bad_listen, &["page"], Duration::ZERO).await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.contains("status page on not an address"), "{out}");
+        let mut ok_listen = full.clone();
+        ok_listen.push(("LNADDR_NODE_PAGE_LISTEN".into(), "127.0.0.1:0".into()));
+        assert_eq!(run(ok_listen, &["page"], Duration::ZERO).await.0, ExitCode::SUCCESS);
+
+        // A public directory that cannot be written, a data directory that
+        // cannot be made: both fail plainly.
+        let file = r.dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let mut bad_public = full.clone();
+        bad_public.push((
+            "LNADDR_NODE_PUBLIC_DIR".into(),
+            file.join("public").display().to_string(),
+        ));
+        assert_eq!(run(bad_public.clone(), &[], Duration::ZERO).await.0, ExitCode::FAILURE);
+        bad_public.retain(|(k, _)| k != "LNADDR_NODE_GATEWAYS");
+        assert_eq!(run(bad_public, &[], Duration::ZERO).await.0, ExitCode::FAILURE);
+        let mut bad_data = full.clone();
+        bad_data.push(("LNADDR_NODE_DATA_DIR".into(), file.join("data").display().to_string()));
+        assert_eq!(run(bad_data.clone(), &[], Duration::ZERO).await.0, ExitCode::FAILURE);
+        bad_data.retain(|(k, _)| k != "LNADDR_NODE_GATEWAYS");
+        assert_eq!(run(bad_data, &[], Duration::ZERO).await.0, ExitCode::FAILURE);
     }
 
     #[tokio::test]

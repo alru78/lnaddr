@@ -91,7 +91,8 @@ $ curl -s "http://127.0.0.1:8090/.well-known/lnurlp/alice/callback?amount=1" | j
 
 ## Quick start
 
-There are no published images yet. Build both from this repository:
+Each release publishes the node's image, `ghcr.io/deadhop/lnaddr-node` (amd64 and arm64). Build
+the gateway's, or both, from this repository:
 
 ```sh
 git clone https://github.com/deadhop/lnaddr && cd lnaddr
@@ -130,6 +131,20 @@ layer can lock the later ones out.
 [deadhop/server](https://github.com/deadhop/server)): routing rules, proxy groups, relay health
 and a privacy audit. You manage them from the network console (`console/` in
 [deadhop/js](https://github.com/deadhop/js)) with an admin key.
+
+## On Umbrel and StartOS
+
+`lnaddr-node` is packaged for umbrelOS ([deadhop/umbrel](https://github.com/deadhop/umbrel)) and
+StartOS ([deadhop/deadhop-lnaddr-startos](https://github.com/deadhop/deadhop-lnaddr-startos)),
+next to the platform's LND. The gateway still runs on a public host. The package connects the
+node to LND and declares the platform (`LNADDR_NODE_PLATFORM`) and its Tor proxy. You enter the
+gateway's key and your addresses in the platform's settings form.
+
+The node still opens no port. With `LNADDR_NODE_PUBLIC_DIR` set, it writes its public key and
+its state there, and `lnaddr-node page` serves a read-only status page from those files in a
+separate container. Until the node has its settings, it waits in setup mode instead of exiting.
+The page then shows the node's key and lists what to enter, and where. `lnaddr-node ready` exits
+0 once the node serves, for health checks in an image with no shell.
 
 ## The gateway's admin interface
 

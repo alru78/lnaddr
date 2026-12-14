@@ -435,6 +435,13 @@ impl NetworkHost for Service {
             .collect())
     }
 
+    fn platform_facts(&self) -> Option<deadhop_netengine::privacy::PlatformFacts> {
+        self.config()
+            .platform
+            .as_ref()
+            .map(crate::node::platform::Platform::facts)
+    }
+
     fn audit_facts(&self) -> AuditFacts {
         AuditFacts {
             service: "lnaddr-node".into(),

@@ -6,4 +6,6 @@ pub mod config;
 pub mod invoices;
 pub mod mcp;
 pub mod network;
+pub mod page;
+pub mod platform;
 pub mod service;

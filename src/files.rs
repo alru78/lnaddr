@@ -46,12 +46,28 @@ pub fn read_private(path: &Path) -> Result<Option<String>, String> {
 /// given as hex, the form its HTTP header takes.
 pub fn read_secret_text(path: &Path) -> Result<String, String> {
     match read_private_bytes(path)? {
-        Some(bytes) => match std::str::from_utf8(&bytes) {
-            Ok(text) if text.trim().is_empty() => Err(format!("{} is empty", path.display())),
-            Ok(text) => Ok(text.trim().to_string()),
-            Err(_) => Ok(hex::encode(bytes)),
-        },
+        Some(bytes) => secret_text(path, bytes),
         None => Err(format!("{} does not exist", path.display())),
+    }
+}
+
+/// A secret that must exist, as text, from a file that another program owns
+/// and protects (a node platform's Lightning app): its permissions are that
+/// program's to set, so they are not checked here.
+pub fn read_shared_secret_text(path: &Path) -> Result<String, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(format!("{} does not exist", path.display())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    secret_text(path, bytes)
+}
+
+fn secret_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
+    match std::str::from_utf8(&bytes) {
+        Ok(text) if text.trim().is_empty() => Err(format!("{} is empty", path.display())),
+        Ok(text) => Ok(text.trim().to_string()),
+        Err(_) => Ok(hex::encode(bytes)),
     }
 }
 

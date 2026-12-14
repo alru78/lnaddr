@@ -546,7 +546,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "deadhop-common"
 version = "0.1.0"
-source = "git+https://github.com/deadhop/server?branch=main#4f0e5a44676c773862256116b50f8079312fedcd"
+source = "git+https://github.com/deadhop/server?branch=main#590407d37dab633fa2547a919c7b6a4e4a567c72"
 dependencies = [
  "bip39",
  "bitcoin",
@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "deadhop-cvm"
 version = "0.1.0"
-source = "git+https://github.com/deadhop/server?branch=main#4f0e5a44676c773862256116b50f8079312fedcd"
+source = "git+https://github.com/deadhop/server?branch=main#590407d37dab633fa2547a919c7b6a4e4a567c72"
 dependencies = [
  "contextvm-sdk",
  "nostr-sdk",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "deadhop-lnaddr"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "deadhop-net"
 version = "0.1.0"
-source = "git+https://github.com/deadhop/server?branch=main#4f0e5a44676c773862256116b50f8079312fedcd"
+source = "git+https://github.com/deadhop/server?branch=main#590407d37dab633fa2547a919c7b6a4e4a567c72"
 dependencies = [
  "async-trait",
  "async-wsocket",
@@ -629,7 +629,7 @@ dependencies = [
 [[package]]
 name = "deadhop-netengine"
 version = "0.1.0"
-source = "git+https://github.com/deadhop/server?branch=main#4f0e5a44676c773862256116b50f8079312fedcd"
+source = "git+https://github.com/deadhop/server?branch=main#590407d37dab633fa2547a919c7b6a4e4a567c72"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -653,7 +653,7 @@ dependencies = [
 [[package]]
 name = "deadhop-tlspin"
 version = "0.1.0"
-source = "git+https://github.com/deadhop/server?branch=main#4f0e5a44676c773862256116b50f8079312fedcd"
+source = "git+https://github.com/deadhop/server?branch=main#590407d37dab633fa2547a919c7b6a4e4a567c72"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",

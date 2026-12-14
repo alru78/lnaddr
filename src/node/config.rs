@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::bolt11::Network;
 use crate::lnurl;
 use crate::node::backend::Kind;
+use crate::node::platform::Platform;
 use crate::settings::{self, Sources, SourcesLayer};
 
 /// The relays used when none are configured.
@@ -133,6 +134,9 @@ pub struct LimitsLayer {
 #[serde(deny_unknown_fields)]
 pub struct Layer {
     pub data_dir: Option<PathBuf>,
+    /// Where the node publishes its public key and status for a status
+    /// page (`lnaddr-node page`). Nothing secret is written there.
+    pub public_dir: Option<PathBuf>,
     pub relays: Option<Vec<String>>,
     pub gateways: Option<Vec<String>>,
     pub admins: Option<Vec<String>>,
@@ -226,6 +230,9 @@ impl std::fmt::Debug for BackendConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
+    pub public_dir: Option<PathBuf>,
+    /// The node platform whose package runs the node, if one does.
+    pub platform: Option<Platform>,
     pub relays: Vec<String>,
     pub gateways: Vec<PublicKey>,
     pub admins: Vec<PublicKey>,
@@ -245,7 +252,16 @@ fn merge(a: &mut Layer, b: Layer) {
     macro_rules! take {
         ($($f:ident),*) => { $( if b.$f.is_some() { a.$f = b.$f; } )* };
     }
-    take!(data_dir, relays, gateways, admins, socks5, proxy_locked, network);
+    take!(
+        data_dir,
+        public_dir,
+        relays,
+        gateways,
+        admins,
+        socks5,
+        proxy_locked,
+        network
+    );
     if let Some(bb) = b.backend {
         let ab = a.backend.get_or_insert_with(Default::default);
         macro_rules! takeb {
@@ -313,6 +329,7 @@ fn env_layer(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Layer, String> {
     };
     Ok(Layer {
         data_dir: get("DATA_DIR").map(PathBuf::from),
+        public_dir: get("PUBLIC_DIR").map(PathBuf::from),
         relays: get("RELAYS").map(|v| settings::list(&v)),
         gateways: get("GATEWAYS").map(|v| settings::list(&v)),
         admins: get("ADMINS").map(|v| settings::list(&v)),
@@ -376,9 +393,38 @@ pub fn data_dir_only(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<Stri
         .unwrap_or_else(|| default_data_dir(lookup))
 }
 
+/// Just the public directory, for the status page and for setup mode,
+/// which run without a full configuration. `None` when none is set or the
+/// configuration cannot be read.
+pub fn public_dir_only(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    layers(builtin, lookup).ok().and_then(|(l, _)| l.public_dir)
+}
+
+/// The settings a node in setup mode still lacks, by their environment
+/// names: keys to answer, a backend, addresses to serve. Empty when the
+/// configuration cannot be read at all.
+pub fn missing(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let Ok((l, _)) = layers(builtin, lookup) else {
+        return Vec::new();
+    };
+    let none = |v: &Option<Vec<String>>| v.as_ref().is_none_or(Vec::is_empty);
+    let mut out = Vec::new();
+    if none(&l.gateways) && none(&l.admins) {
+        out.push("LNADDR_NODE_GATEWAYS");
+    }
+    if l.backend.as_ref().is_none_or(|b| b.kind.is_none()) {
+        out.push("LNADDR_NODE_BACKEND");
+    }
+    if l.addresses.as_ref().is_none_or(BTreeMap::is_empty) {
+        out.push("LNADDR_NODE_ADDRESSES");
+    }
+    out
+}
+
 /// Load and check the configuration. `builtin` is the compiled-in layer;
 /// the file comes from `LNADDR_NODE_CONFIG`.
 pub fn load(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
+    let platform = Platform::from_lookup(lookup)?;
     let (mut layer, sources) = layers(builtin, lookup)?;
     let data_dir = layer.data_dir.clone().unwrap_or_else(|| default_data_dir(lookup));
     if sources.remote {
@@ -397,7 +443,7 @@ pub fn load(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> R
             }
         }
     }
-    finish(layer, data_dir, sources)
+    finish(layer, data_dir, sources, platform)
 }
 
 /// Saved remote settings, if any.
@@ -437,7 +483,10 @@ pub fn local_host(host: &str) -> bool {
     !bare.contains('.') || bare.ends_with(".local") || bare.ends_with(".internal") || settings::is_overlay_host(bare)
 }
 
-fn backend(b: BackendLayer) -> Result<BackendConfig, String> {
+/// The backend. `shared` is a platform's package running the node: the
+/// credential file then belongs to the platform's Lightning app, which sets
+/// its permissions, and is read even when others may read it too.
+fn backend(b: BackendLayer, shared: bool) -> Result<BackendConfig, String> {
     let kind: Kind = b
         .kind
         .as_deref()
@@ -458,6 +507,9 @@ fn backend(b: BackendLayer) -> Result<BackendConfig, String> {
     }
     let secret = match (b.secret, b.secret_file) {
         (Some(s), _) => s,
+        (None, Some(path)) if shared => {
+            crate::files::read_shared_secret_text(&path).map_err(|e| format!("backend: {e}"))?
+        }
         (None, Some(path)) => crate::files::read_secret_text(&path).map_err(|e| format!("backend: {e}"))?,
         (None, None) => return Err("backend: set backend.secret_file (or backend.secret)".into()),
     };
@@ -481,7 +533,7 @@ fn backend(b: BackendLayer) -> Result<BackendConfig, String> {
     })
 }
 
-fn finish(layer: Layer, data_dir: PathBuf, sources: Sources) -> Result<Config, String> {
+fn finish(layer: Layer, data_dir: PathBuf, sources: Sources, platform: Option<Platform>) -> Result<Config, String> {
     let relays = layer
         .relays
         .unwrap_or_else(|| DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect());
@@ -496,9 +548,16 @@ fn finish(layer: Layer, data_dir: PathBuf, sources: Sources) -> Result<Config, S
     if gateways.is_empty() && admins.is_empty() {
         return Err("gateways: set the gateway's public key (run `lnaddr-gateway pubkey` on the gateway)".into());
     }
-    let socks5 = layer.socks5.as_deref().map(settings::proxy_url).transpose()?;
+    let mut socks5 = layer.socks5.as_deref().map(settings::proxy_url).transpose()?;
+    let mut proxy_locked = layer.proxy_locked.unwrap_or(false);
+    // Relays through Tor, in the package's settings: every relay through the
+    // platform's Tor, and the proxies locked to it.
+    if let Some(tor) = platform.as_ref().and_then(Platform::relay_proxy) {
+        socks5 = Some(tor.to_string());
+        proxy_locked = true;
+    }
     let network: Network = layer.network.as_deref().unwrap_or("bitcoin").parse()?;
-    let backend = backend(layer.backend.unwrap_or_default())?;
+    let backend = backend(layer.backend.unwrap_or_default(), platform.is_some())?;
     let mut limits = Limits::default();
     if let Some(l) = &layer.limits {
         limits.apply(l);
@@ -510,11 +569,13 @@ fn finish(layer: Layer, data_dir: PathBuf, sources: Sources) -> Result<Config, S
     }
     Ok(Config {
         data_dir,
+        public_dir: layer.public_dir,
+        platform,
         relays,
         gateways,
         admins,
         socks5,
-        proxy_locked: layer.proxy_locked.unwrap_or(false),
+        proxy_locked,
         network,
         backend,
         limits,
@@ -763,6 +824,67 @@ description = "Only"
         insecure.push(("LNADDR_NODE_BACKEND_URL", "http://lnbits.example.com".into()));
         insecure.push(("LNADDR_NODE_BACKEND_INSECURE_HTTP", "yes".into()));
         assert!(load_pairs(None, &insecure).is_ok());
+    }
+
+    #[test]
+    fn a_platform_package_brings_tor_and_its_lightning_app_s_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let macaroon = dir.path().join("invoice.macaroon");
+        std::fs::write(&macaroon, [0x02u8, 0xff, 0x00]).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&macaroon, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut pairs: Vec<(&str, String)> = minimal()
+            .into_iter()
+            .filter(|(k, _)| *k != "LNADDR_NODE_BACKEND_SECRET")
+            .collect();
+        pairs.push(("LNADDR_NODE_BACKEND_SECRET_FILE", macaroon.display().to_string()));
+        // On any other host, a credential others can read is refused.
+        assert!(load_pairs(None, &pairs).unwrap_err().contains("chmod 600"));
+        pairs.push(("LNADDR_NODE_PLATFORM", "umbrel".into()));
+        pairs.push(("LNADDR_NODE_TOR_PROXY", "socks5://10.21.21.11:9050".into()));
+        pairs.push(("LNADDR_NODE_PUBLIC_DIR", "/public".into()));
+        let c = load_pairs(None, &pairs).unwrap();
+        assert_eq!(c.backend.secret, "02ff00", "the app's macaroon, as hex");
+        assert_eq!(c.public_dir, Some(PathBuf::from("/public")));
+        assert_eq!((c.socks5, c.proxy_locked), (None, false), "Tor is offered, not used");
+        pairs.push(("LNADDR_NODE_USE_TOR", "true".into()));
+        let c = load_pairs(None, &pairs).unwrap();
+        assert_eq!(c.socks5.as_deref(), Some("socks5://10.21.21.11:9050"));
+        assert!(c.proxy_locked, "Relays through Tor locks the proxies");
+        assert!(c.platform.unwrap().use_tor);
+        // The platform's file that is not there, or empty.
+        let mut gone = pairs.clone();
+        gone.retain(|(k, _)| *k != "LNADDR_NODE_BACKEND_SECRET_FILE");
+        gone.push(("LNADDR_NODE_BACKEND_SECRET_FILE", "/does/not/exist".into()));
+        assert!(load_pairs(None, &gone).unwrap_err().contains("does not exist"));
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, " ").unwrap();
+        gone.pop();
+        gone.push(("LNADDR_NODE_BACKEND_SECRET_FILE", empty.display().to_string()));
+        assert!(load_pairs(None, &gone).unwrap_err().contains("is empty"));
+        gone.pop();
+        gone.push(("LNADDR_NODE_BACKEND_SECRET_FILE", dir.path().display().to_string()));
+        assert!(load_pairs(None, &gone).is_err(), "a directory is no credential");
+        // A platform's own setting with a mistake stops the load.
+        pairs.push(("LNADDR_NODE_PLATFORM", "nas".into()));
+        let lookup = |k: &str| pairs.iter().rev().find(|(a, _)| *a == k).map(|(_, v)| v.clone());
+        assert!(load(None, &lookup).unwrap_err().contains("not umbrel or startos"));
+    }
+
+    #[test]
+    fn setup_mode_knows_what_is_missing_and_where_to_publish() {
+        let lookup = env(&[("LNADDR_NODE_PUBLIC_DIR", "/public")]);
+        assert_eq!(public_dir_only(None, &lookup), Some(PathBuf::from("/public")));
+        assert_eq!(
+            missing(None, &lookup),
+            vec!["LNADDR_NODE_GATEWAYS", "LNADDR_NODE_BACKEND", "LNADDR_NODE_ADDRESSES"]
+        );
+        let pairs = minimal();
+        let lookup = |k: &str| pairs.iter().find(|(a, _)| *a == k).map(|(_, v)| v.clone());
+        assert!(missing(None, &lookup).is_empty());
+        assert_eq!(public_dir_only(None, &lookup), None);
+        let broken = env(&[("LNADDR_NODE_CONFIG", "/does/not/exist")]);
+        assert!(missing(None, &broken).is_empty() && public_dir_only(None, &broken).is_none());
     }
 
     #[test]
