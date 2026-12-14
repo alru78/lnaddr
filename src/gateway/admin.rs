@@ -94,7 +94,7 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn short(npub: &str) -> String {
+pub(crate) fn short(npub: &str) -> String {
     if npub.len() > 20 {
         format!("{}…{}", &npub[..12], &npub[npub.len() - 6..])
     } else {
@@ -102,7 +102,7 @@ fn short(npub: &str) -> String {
     }
 }
 
-fn ago(secs: Option<u64>) -> String {
+pub(crate) fn ago(secs: Option<u64>) -> String {
     match secs {
         None => "never".into(),
         Some(s) if s < 60 => format!("{s}s ago"),
@@ -124,7 +124,7 @@ fn secure_headers(r: &mut Response) {
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 }
 
-fn html(status: StatusCode, body: String) -> Response {
+pub(crate) fn html(status: StatusCode, body: String) -> Response {
     let mut r = (status, body).into_response();
     r.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -148,7 +148,7 @@ fn redirect(to: &str) -> Response {
 
 /// A page. `nav` is the signed-in navigation: the current link and the
 /// session's CSRF token, which the sign-out form carries.
-fn layout(title: &str, nav: Option<(&str, &str)>, body: &str) -> String {
+pub(crate) fn layout(title: &str, nav: Option<(&str, &str)>, body: &str) -> String {
     let links = match nav {
         Some((on, csrf)) => {
             let a = |href: &str, label: &str| {
@@ -898,7 +898,7 @@ async fn post_limits(State(a): St, Path(i): Path<usize>, headers: HeaderMap, For
     finish(&a, i, &f.csrf, outcome).await
 }
 
-async fn asset(Path(file): Path<String>) -> Response {
+pub(crate) async fn asset(Path(file): Path<String>) -> Response {
     let (ctype, body): (&'static str, Vec<u8>) = match file.as_str() {
         "app.css" => ("text/css; charset=utf-8", CSS.as_bytes().to_vec()),
         "favicon.svg" => ("image/svg+xml", FAVICON.as_bytes().to_vec()),

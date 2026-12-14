@@ -528,6 +528,16 @@ impl Service {
         refuse(code::BACKEND, "the Lightning node did not make an invoice")
     }
 
+    /// The names served now, and the invoices made and failed since start,
+    /// for the status page.
+    pub fn snapshot(&self) -> (Vec<String>, u64, u64) {
+        (
+            self.read().addresses.keys().cloned().collect(),
+            self.made.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+        )
+    }
+
     /// The last backend failure, for this host's own diagnostics.
     pub fn last_error(&self) -> Option<String> {
         lock(&self.last_error).clone()
@@ -700,6 +710,8 @@ pub mod tests {
         });
         Config {
             data_dir: data_dir.to_path_buf(),
+            public_dir: None,
+            platform: None,
             relays: vec!["ws://127.0.0.1:1".into()],
             gateways: vec![gateway_keys().public_key()],
             admins: vec![admin_keys().public_key()],
