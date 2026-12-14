@@ -115,6 +115,10 @@ pub struct BackendLayer {
     pub tls_cert_sha256: Option<String>,
     /// The backend's own certificate (LND's tls.cert): pinned exactly.
     pub tls_cert_file: Option<PathBuf>,
+    /// Certificate authorities (PEM) the backend's chain must lead to, its
+    /// name checked too: for a backend behind a platform's TLS proxy. Not
+    /// with a pin.
+    pub tls_ca_file: Option<PathBuf>,
     pub timeout_secs: Option<u64>,
     /// Allow plain http to a host that is not local.
     pub insecure_http: Option<bool>,
@@ -211,7 +215,7 @@ pub struct BackendConfig {
     pub kind: Kind,
     pub url: String,
     pub secret: String,
-    pub pin: Option<Vec<[u8; 32]>>,
+    pub trust: Option<crate::tls::Trust>,
     pub timeout: Duration,
 }
 
@@ -221,7 +225,7 @@ impl std::fmt::Debug for BackendConfig {
             .field("kind", &self.kind)
             .field("url", &self.url)
             .field("secret", &settings::redact(true))
-            .field("pin", &self.pin.as_deref().map(crate::tls::pins_hex))
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -274,6 +278,7 @@ fn merge(a: &mut Layer, b: Layer) {
             secret_file,
             tls_cert_sha256,
             tls_cert_file,
+            tls_ca_file,
             timeout_secs,
             insecure_http
         );
@@ -310,6 +315,7 @@ fn env_layer(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Layer, String> {
         secret_file: get("BACKEND_SECRET_FILE").map(PathBuf::from),
         tls_cert_sha256: get("BACKEND_TLS_CERT_SHA256"),
         tls_cert_file: get("BACKEND_TLS_CERT_FILE").map(PathBuf::from),
+        tls_ca_file: get("BACKEND_TLS_CA_FILE").map(PathBuf::from),
         timeout_secs: None,
         insecure_http: None,
     };
@@ -513,13 +519,24 @@ fn backend(b: BackendLayer, shared: bool) -> Result<BackendConfig, String> {
         (None, Some(path)) => crate::files::read_secret_text(&path).map_err(|e| format!("backend: {e}"))?,
         (None, None) => return Err("backend: set backend.secret_file (or backend.secret)".into()),
     };
+    let read = |path: &PathBuf| std::fs::read_to_string(path).map_err(|e| format!("backend: {}: {e}", path.display()));
     let pin = match (b.tls_cert_sha256, b.tls_cert_file) {
         (Some(p), _) => Some(crate::tls::parse_pins(&p).map_err(|e| format!("backend: {e}"))?),
+        (None, Some(path)) => Some(vec![crate::tls::fingerprint(
+            &crate::tls::first_pem_cert(&read(&path)?).map_err(|e| format!("backend: {e}"))?,
+        )]),
+        (None, None) => None,
+    };
+    let trust = match (pin, b.tls_ca_file) {
+        (Some(_), Some(_)) => {
+            return Err("backend: a certificate pin and tls_ca_file exclude each other: set one".into());
+        }
+        (Some(p), None) => Some(crate::tls::Trust::Pins(p)),
         (None, Some(path)) => {
-            let pem = std::fs::read_to_string(&path).map_err(|e| format!("backend: {}: {e}", path.display()))?;
-            Some(vec![crate::tls::fingerprint(
-                &crate::tls::first_pem_cert(&pem).map_err(|e| format!("backend: {e}"))?,
-            )])
+            let roots = crate::tls::pem_certs(&read(&path)?)
+                .and_then(|r| crate::tls::check_roots(&r).map(|_| r))
+                .map_err(|e| format!("backend: {}: {e}", path.display()))?;
+            Some(crate::tls::Trust::Roots(roots))
         }
         (None, None) => None,
     };
@@ -528,7 +545,7 @@ fn backend(b: BackendLayer, shared: bool) -> Result<BackendConfig, String> {
         kind,
         url,
         secret,
-        pin,
+        trust,
         timeout,
     })
 }
@@ -680,7 +697,7 @@ invoices_per_minute = 5
         assert_eq!(c.data_dir, Path::new("/builtin"));
         assert_eq!(c.backend.kind, Kind::Lnd);
         assert_eq!(c.backend.secret, "from-builtin");
-        assert_eq!(c.backend.pin, Some(vec![[0xab; 32]]));
+        assert_eq!(c.backend.trust, Some(crate::tls::Trust::Pins(vec![[0xab; 32]])));
         assert_eq!(c.backend.timeout, Duration::from_secs(3));
         assert_eq!(c.limits.invoices_per_minute, 5);
         assert_eq!(c.limits.concurrent, 2);
@@ -888,6 +905,33 @@ description = "Only"
     }
 
     #[test]
+    fn a_ca_file_checks_the_chain_instead_of_a_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = crate::tls::testutil::ca_signed(&["10.0.3.1"]);
+        let path = dir.path().join("tls.cert");
+        std::fs::write(&path, &ca.ca_pem).unwrap();
+        let mut pairs = minimal();
+        pairs.push(("LNADDR_NODE_BACKEND_TLS_CA_FILE", path.display().to_string()));
+        let c = load_pairs(None, &pairs).unwrap();
+        let roots = crate::tls::pem_certs(&ca.ca_pem).unwrap();
+        assert_eq!(c.backend.trust, Some(crate::tls::Trust::Roots(roots)));
+        let mut both = pairs.clone();
+        both.push(("LNADDR_NODE_BACKEND_TLS_CERT_SHA256", "ab".repeat(32)));
+        assert!(load_pairs(None, &both).unwrap_err().contains("exclude each other"));
+        let with = |file: &std::path::Path| {
+            let mut p = minimal();
+            p.push(("LNADDR_NODE_BACKEND_TLS_CA_FILE", file.display().to_string()));
+            load_pairs(None, &p).unwrap_err()
+        };
+        assert!(with(&dir.path().join("absent")).contains("absent"));
+        let junk = dir.path().join("junk");
+        std::fs::write(&junk, "junk").unwrap();
+        assert!(with(&junk).contains("no certificate"));
+        std::fs::write(&junk, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+        assert!(with(&junk).contains("no usable certificate authority"));
+    }
+
+    #[test]
     fn a_certificate_file_is_pinned_exactly() {
         let dir = tempfile::tempdir().unwrap();
         let cert = crate::tls::testutil::self_signed();
@@ -896,7 +940,10 @@ description = "Only"
         let mut pairs = minimal();
         pairs.push(("LNADDR_NODE_BACKEND_TLS_CERT_FILE", path.display().to_string()));
         let c = load_pairs(None, &pairs).unwrap();
-        assert_eq!(c.backend.pin, Some(vec![crate::tls::fingerprint(&cert.der)]));
+        assert_eq!(
+            c.backend.trust,
+            Some(crate::tls::Trust::Pins(vec![crate::tls::fingerprint(&cert.der)]))
+        );
         let secret = dir.path().join("pw");
         crate::files::write_private(&secret, "filepw\n").unwrap();
         let mut file_secret = minimal();
