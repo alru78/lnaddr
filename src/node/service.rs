@@ -138,7 +138,7 @@ impl Service {
 
     fn with_ledger(cfg: Config, now: fn() -> u64, ledger: Ledger) -> Self {
         let b = &cfg.backend;
-        let backend = Backend::new(b.kind, &b.url, b.secret.clone(), b.pin.clone(), b.timeout);
+        let backend = Backend::new(b.kind, &b.url, b.secret.clone(), b.trust.clone(), b.timeout);
         let limiter = std::sync::Arc::new(RateLimiter::new(
             cfg.limits.invoices_per_minute,
             cfg.limits.per_caller_per_minute,
@@ -325,6 +325,7 @@ impl Service {
             bolt11::check(&pr, &want).map_err(|e| self.failure(format!("the backend's invoice was refused: {e}")))?;
         *lock(&self.payee) = Some(checked.payee);
         self.made.fetch_add(1, Ordering::Relaxed);
+        self.backend_answered();
         tracing::info!(name = %p.name, msat = p.amount_msat, comment = ?comment, "invoice made");
         let now = (self.now)();
         let record = Record {
@@ -365,11 +366,13 @@ impl Service {
         if !r.open(now) || !self.due(payment_hash, now) {
             return Ok(r);
         }
-        let paid = match self.backend.lookup_invoice(payment_hash).await {
-            Ok(Some(paid)) => paid,
-            Ok(None) => return Ok(r),
-            Err(e) => return Err(self.lookup_failure(e)),
-        };
+        let found = self
+            .backend
+            .lookup_invoice(payment_hash)
+            .await
+            .map_err(|e| self.lookup_failure(e))?;
+        self.backend_answered();
+        let Some(paid) = found else { return Ok(r) };
         let matches = hex::decode(&paid.preimage).is_ok_and(|p| hex::encode(lnurl::sha256(&p)) == payment_hash);
         if !matches {
             return Err(self.lookup_failure("the backend's preimage does not match the payment hash".into()));
@@ -520,6 +523,12 @@ impl Service {
         })
     }
 
+    /// The backend did what was asked: a failure before it is history, not
+    /// the backend's state, so the status page stops showing it.
+    fn backend_answered(&self) {
+        *lock(&self.last_error) = None;
+    }
+
     /// Record a backend failure; the caller learns only that it failed.
     fn failure(&self, detail: String) -> Refusal {
         tracing::warn!(error = %detail, "invoice failed");
@@ -538,7 +547,7 @@ impl Service {
         )
     }
 
-    /// The last backend failure, for this host's own diagnostics.
+    /// The backend's last failure, until it answers again: for this host's own diagnostics.
     pub fn last_error(&self) -> Option<String> {
         lock(&self.last_error).clone()
     }
@@ -572,7 +581,10 @@ impl Service {
                 kind: b.kind.name().into(),
                 url: b.url.clone(),
                 secret: crate::settings::redact(true).into(),
-                tls_pin: b.pin.as_deref().map(crate::tls::pins_text),
+                tls_pin: match &b.trust {
+                    Some(crate::tls::Trust::Pins(p)) => Some(crate::tls::pins_text(p)),
+                    _ => None,
+                },
             },
             limits: proto::LimitsView {
                 invoices_per_minute: s.limits.invoices_per_minute,
@@ -722,7 +734,7 @@ pub mod tests {
                 kind,
                 url: url.into(),
                 secret: SECRET.into(),
-                pin: None,
+                trust: None,
                 timeout: Duration::from_secs(5),
             },
             limits: Limits::default(),
@@ -1108,6 +1120,12 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(all.invoices[0].state, "pending");
+        // A lookup the backend answers clears the failure.
+        assert!(svc.last_error().is_some());
+        *fake.fail.lock().unwrap() = None;
+        tokio::time::sleep(Duration::from_secs(CHECK_GAP_SECS)).await;
+        assert!(svc.verify_invoice(&gw, verify("alice", &hash)).await.is_ok());
+        assert_eq!(svc.last_error(), None);
     }
 
     #[tokio::test]
@@ -1257,6 +1275,10 @@ pub mod tests {
         assert!(st.last_error.unwrap().contains("refused"));
         assert_eq!(st.backend, "lnd");
         assert!(st.remote_settings);
+        // Once the backend makes an invoice again, the failure is history.
+        *fake.wrong_amount.lock().unwrap() = None;
+        assert!(svc.make_invoice(&gw, params("alice", 1000)).await.is_ok());
+        assert_eq!(svc.last_error(), None);
     }
 
     #[tokio::test]
@@ -1294,6 +1316,12 @@ pub mod tests {
         let admin = caller(&admin_keys());
         let view = svc.config_view(&admin).unwrap();
         assert_eq!(view.backend.secret, "(set)");
+        assert_eq!(view.backend.tls_pin, None);
+        let other = tempfile::tempdir().unwrap();
+        let mut cfg = test_config("https://127.0.0.1:9", Kind::Lnd, other.path());
+        cfg.backend.trust = Some(crate::tls::Trust::Pins(vec![[0xab; 32]]));
+        let pinned = Service::new(cfg).config_view(&admin).unwrap();
+        assert_eq!(pinned.backend.tls_pin, Some("ab".repeat(32)));
         assert!(view.gateways[0].starts_with("npub1"));
         assert_eq!(view.addresses.len(), 2);
         let set = proto::SetAddressParams {

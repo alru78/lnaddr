@@ -96,10 +96,26 @@ fn excerpt(body: &str) -> String {
     line.trim().to_string()
 }
 
+/// An error and its causes in one line ("error sending request: …: invalid
+/// peer certificate: …"), so a timeout reads differently from a refused
+/// certificate.
+fn causes(e: &dyn std::error::Error) -> String {
+    let mut line = e.to_string();
+    let mut next = e.source();
+    while let Some(cause) = next {
+        let text = cause.to_string();
+        if !line.contains(&text) {
+            line = format!("{line}: {text}");
+        }
+        next = cause.source();
+    }
+    line
+}
+
 impl Backend {
-    pub fn new(kind: Kind, base: &str, secret: String, pin: Option<Vec<[u8; 32]>>, timeout: Duration) -> Self {
+    pub fn new(kind: Kind, base: &str, secret: String, trust: Option<crate::tls::Trust>, timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
-            .use_preconfigured_tls(crate::tls::client_config(pin))
+            .use_preconfigured_tls(crate::tls::client_config(trust))
             .connect_timeout(timeout.min(Duration::from_secs(5)))
             .timeout(timeout)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -250,12 +266,12 @@ impl Backend {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("the {} backend is unreachable: {e}", self.kind.name()))?;
+            .map_err(|e| format!("the {} backend is unreachable: {}", self.kind.name(), causes(&e)))?;
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| format!("the {} backend's reply broke off: {e}", self.kind.name()))?;
+            .map_err(|e| format!("the {} backend's reply broke off: {}", self.kind.name(), causes(&e)))?;
         if !status.is_success() {
             return Err(format!(
                 "the {} backend answered {}: {}",
@@ -517,11 +533,16 @@ pub mod testutil {
         fake: Arc<Fake>,
         cert: crate::tls::testutil::SelfSigned,
     ) -> (String, crate::tls::testutil::SelfSigned) {
+        let port = listen_tls(fake, cert.acceptor.clone()).await;
+        (format!("https://localhost:{port}"), cert)
+    }
+
+    /// Serve the fake over TLS with this acceptor; the port it listens on.
+    pub async fn listen_tls(fake: Arc<Fake>, acceptor: tokio_rustls::TlsAcceptor) -> u16 {
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use hyper_util::service::TowerToHyperService;
-        let acceptor = cert.acceptor.clone();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://localhost:{}", l.local_addr().unwrap().port());
+        let port = l.local_addr().unwrap().port();
         let app = router(fake);
         tokio::spawn(async move {
             loop {
@@ -536,7 +557,7 @@ pub mod testutil {
                 });
             }
         });
-        (url, cert)
+        port
     }
 }
 
@@ -544,6 +565,7 @@ pub mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+    use crate::tls::Trust;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
@@ -654,7 +676,7 @@ mod tests {
             Kind::Lnd,
             &url,
             SECRET.into(),
-            Some(vec![crate::tls::fingerprint(&cert.der)]),
+            Some(Trust::Pins(vec![crate::tls::fingerprint(&cert.der)])),
             Duration::from_secs(5),
         );
         check(&pinned.create_invoice(&req(5_000)).await.unwrap(), 5_000);
@@ -662,14 +684,14 @@ mod tests {
             Kind::Lnd,
             &url,
             SECRET.into(),
-            Some(vec![[0; 32]]),
+            Some(Trust::Pins(vec![[0; 32]])),
             Duration::from_secs(5),
         );
-        assert!(wrong
-            .create_invoice(&req(5_000))
-            .await
-            .unwrap_err()
-            .contains("unreachable"));
+        let e = wrong.create_invoice(&req(5_000)).await.unwrap_err();
+        assert!(
+            e.contains("unreachable") && e.contains("does not match the pinned fingerprint"),
+            "{e}"
+        );
         let roots = Backend::new(Kind::Lnd, &url, SECRET.into(), None, Duration::from_secs(5));
         assert!(roots.create_invoice(&req(5_000)).await.is_err());
         // An older backend that only speaks TLS 1.2.
@@ -678,10 +700,39 @@ mod tests {
             Kind::Cln,
             &url12,
             SECRET.into(),
-            Some(vec![crate::tls::fingerprint(&cert12.der)]),
+            Some(Trust::Pins(vec![crate::tls::fingerprint(&cert12.der)])),
             Duration::from_secs(5),
         );
         check(&old.create_invoice(&req(5_000)).await.unwrap(), 5_000);
+    }
+
+    #[tokio::test]
+    async fn a_backend_behind_a_platform_proxy_is_trusted_through_its_authority() {
+        // The platform's proxy presents its own certificate for the address
+        // the node dials, signed by the platform's authority.
+        let ca = crate::tls::testutil::ca_signed(&["127.0.0.1"]);
+        let port = listen_tls(Arc::new(Fake::default()), ca.acceptor).await;
+        let roots = Trust::Roots(crate::tls::pem_certs(&ca.ca_pem).unwrap());
+        let via_ip = format!("https://127.0.0.1:{port}");
+        let b = Backend::new(
+            Kind::Lnd,
+            &via_ip,
+            SECRET.into(),
+            Some(roots.clone()),
+            Duration::from_secs(5),
+        );
+        check(&b.create_invoice(&req(5_000)).await.unwrap(), 5_000);
+        // The name is checked too: the certificate is not for localhost.
+        let via_name = format!("https://localhost:{port}");
+        let b = Backend::new(Kind::Lnd, &via_name, SECRET.into(), Some(roots), Duration::from_secs(5));
+        let e = b.create_invoice(&req(5_000)).await.unwrap_err();
+        assert!(e.contains("invalid peer certificate"), "{e}");
+        // Another authority is refused.
+        let other = crate::tls::testutil::ca_signed(&["127.0.0.1"]);
+        let other = Trust::Roots(crate::tls::pem_certs(&other.ca_pem).unwrap());
+        let b = Backend::new(Kind::Lnd, &via_ip, SECRET.into(), Some(other), Duration::from_secs(5));
+        let e = b.create_invoice(&req(5_000)).await.unwrap_err();
+        assert!(e.contains("invalid peer certificate"), "{e}");
     }
 
     #[tokio::test]
@@ -716,11 +767,8 @@ mod tests {
         *fake.fail.lock().unwrap() = None;
         *fake.delay.lock().unwrap() = Some(Duration::from_secs(3));
         let quick = Backend::new(Kind::Lnd, &url, SECRET.into(), None, Duration::from_millis(300));
-        assert!(quick
-            .create_invoice(&req(1_000))
-            .await
-            .unwrap_err()
-            .contains("unreachable"));
+        let e = quick.create_invoice(&req(1_000)).await.unwrap_err();
+        assert!(e.contains("unreachable") && e.contains("timed out"), "{e}");
         let gone = Backend::new(
             Kind::Lnd,
             "http://127.0.0.1:9",

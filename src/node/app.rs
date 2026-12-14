@@ -506,11 +506,11 @@ fn print_check(cfg: &Config, out: &mut dyn Write) {
     let _ = writeln!(out, "  gateways   {}", cfg.gateways.len());
     let _ = writeln!(out, "  admins     {}", cfg.admins.len());
     let _ = writeln!(out, "  network    {:?}", cfg.network);
-    let pin = b
-        .pin
-        .as_ref()
-        .map(|p| format!(", pinned {}…", &hex::encode(p[0])[..16]))
-        .unwrap_or_default();
+    let pin = match &b.trust {
+        Some(crate::tls::Trust::Pins(p)) => format!(", pinned {}…", &hex::encode(p[0])[..16]),
+        Some(crate::tls::Trust::Roots(r)) => format!(", certificate checked against {} from its CA file", r.len()),
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
         "  backend    {} at {}{pin}, credential {}",
@@ -1021,10 +1021,17 @@ pub mod tests {
         assert!(start(cfg).await.is_err());
         // A pinned backend says so in the summary.
         let mut pinned = r.cfg.clone();
-        pinned.backend.pin = Some(vec![[0xab; 32]]);
+        pinned.backend.trust = Some(crate::tls::Trust::Pins(vec![[0xab; 32]]));
         let mut out = Vec::new();
         print_check(&pinned, &mut out);
         assert!(String::from_utf8(out).unwrap().contains("pinned abababababababab…"));
+        // So does one checked against its platform's authority.
+        pinned.backend.trust = Some(crate::tls::Trust::Roots(vec![vec![1], vec![2]]));
+        let mut out = Vec::new();
+        print_check(&pinned, &mut out);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("checked against 2 from its CA file"));
         // No addresses: check says so.
         let mut cfg = r.cfg.clone();
         cfg.addresses.clear();
