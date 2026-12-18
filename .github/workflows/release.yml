@@ -1,10 +1,12 @@
 # Release: push a tag vX.Y.Z (or vX.Y.Z-rc.N for a pre-release) whose version
-# matches Cargo.toml. This builds the node image (the Dockerfile's `node`
-# target) on native amd64 and arm64 runners, publishes one multi-arch image to
-# ghcr.io/deadhop/lnaddr-node tagged X.Y.Z (and X.Y, unless it is a
-# pre-release), and creates the GitHub Release. The
-# release body ends with the image pinned by digest; the Umbrel and StartOS
-# packages read that line to follow the release.
+# matches Cargo.toml. This builds the node and gateway images (the
+# Dockerfile's `node` and `gateway` targets) on native amd64 and arm64 runners,
+# publishes one multi-arch image each to ghcr.io/deadhop/lnaddr-node and
+# ghcr.io/deadhop/lnaddr-gateway tagged X.Y.Z (and X.Y, unless it is a
+# pre-release), and creates the GitHub Release. The release body ends with the
+# node image pinned by digest (`image: …`); the Umbrel and StartOS packages read
+# that line to follow the release. The gateway's pin is the line before it
+# (`gateway: …`), so those packages are unaffected.
 #
 # Run it by hand (Actions → release → Run workflow) for a dry run: it builds
 # both images and pushes nothing, as it does on a pull request that changes the image.
@@ -28,6 +30,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/deadhop/lnaddr-node
+  GATEWAY_IMAGE: ghcr.io/deadhop/lnaddr-gateway
 
 jobs:
   version:
@@ -89,16 +92,35 @@ jobs:
           outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+      # The gateway shares the build stage, which this builder already holds,
+      # so it costs no second compile.
+      - id: gateway
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: gateway
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.GATEWAY_IMAGE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=${{ matrix.platform }}
       - if: github.event_name == 'push'
         run: |
-          mkdir -p digests
+          mkdir -p digests/node digests/gateway
           d='${{ steps.build.outputs.digest }}'
-          touch "digests/${d#sha256:}"
+          touch "digests/node/${d#sha256:}"
+          g='${{ steps.gateway.outputs.digest }}'
+          touch "digests/gateway/${g#sha256:}"
       - if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: digest-${{ strategy.job-index }}
-          path: digests/*
+          path: digests/
           retention-days: 1
 
   publish:
@@ -124,24 +146,35 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: One image for both platforms
+      - name: One image for both platforms, each
         run: |
-          tags=(-t "$IMAGE:$VERSION")
-          [ "$PRERELEASE" = true ] || tags+=(-t "$IMAGE:${VERSION%.*}")
-          sources=()
-          for d in digests/*; do sources+=("$IMAGE@sha256:$(basename "$d")"); done
-          [ "${#sources[@]}" -eq 2 ] || { echo "expected 2 platform digests, got ${#sources[@]}" >&2; exit 1; }
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
-      - name: Check it and pin it
+          for pair in "node $IMAGE" "gateway $GATEWAY_IMAGE"; do
+            set -- $pair; image="$2"
+            tags=(-t "$image:$VERSION")
+            [ "$PRERELEASE" = true ] || tags+=(-t "$image:${VERSION%.*}")
+            sources=()
+            for d in "digests/$1"/*; do sources+=("$image@sha256:$(basename "$d")"); done
+            [ "${#sources[@]}" -eq 2 ] || { echo "$1: expected 2 platform digests, got ${#sources[@]}" >&2; exit 1; }
+            docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          done
+      - name: Check them and pin them
         id: pin
         run: |
-          raw="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --raw)"
-          platforms="$(jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")' <<<"$raw")"
-          [ "$platforms" = "linux/amd64,linux/arm64" ] || { echo "platforms: $platforms" >&2; exit 1; }
-          digest="sha256:$(printf '%s' "$raw" | sha256sum | cut -d' ' -f1)"
-          echo "ref=$IMAGE:$VERSION@$digest" >> "$GITHUB_OUTPUT"
+          pin() {
+            raw="$(docker buildx imagetools inspect "$1:$VERSION" --raw)"
+            platforms="$(jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")' <<<"$raw")"
+            [ "$platforms" = "linux/amd64,linux/arm64" ] || { echo "$1 platforms: $platforms" >&2; exit 1; }
+            echo "$1:$VERSION@sha256:$(printf '%s' "$raw" | sha256sum | cut -d' ' -f1)"
+          }
+          # Assign first, so a failed check stops the step.
+          node="$(pin "$IMAGE")"
+          gateway="$(pin "$GATEWAY_IMAGE")"
+          echo "ref=$node" >> "$GITHUB_OUTPUT"
+          echo "gateway=$gateway" >> "$GITHUB_OUTPUT"
       - name: GitHub Release
         run: |
           flags=(--generate-notes --verify-tag -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME")
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" "${flags[@]}" --notes "image: ${{ steps.pin.outputs.ref }}"
+          # Keep `image: …` (the node) as the last line: the packages read it.
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" --notes "gateway: ${{ steps.pin.outputs.gateway }}
+          image: ${{ steps.pin.outputs.ref }}"
